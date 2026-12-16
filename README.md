@@ -148,6 +148,16 @@ if ($received !== null) {
 }
 ```
 
+**Long-running processing:** a peek-lock expires after the queue's *lock duration* (1 minute by default). Renew it if processing may take longer, or the message will be redelivered:
+
+```php
+if ($received !== null) {
+    AzureServiceBus::renewLock($received);
+}
+```
+
+Pass the message returned by `peekLock()` or `receiveFromSubscription()`. Renewal uses its original `Location` URL, available via `getLockLocation()`, because the URL's message reference can differ from `MessageId`. A missing location or one outside the configured HTTPS namespace raises `AzureServiceBusException` before sending a request.
+
 ### Topic Subscriptions
 
 ```php
@@ -162,6 +172,7 @@ if ($received !== null) {
         $received->getMessageId(),
         $received->getLockToken()
     );
+    // or AzureServiceBus::abandonSubscriptionMessage(...) to release it for redelivery
 }
 ```
 
@@ -237,6 +248,16 @@ php artisan queue:work azure --queue=orders
 ```
 
 Jobs implement the full Laravel job lifecycle including automatic retries, `delete()` on success, and `release()` (abandon) on failure.
+
+> **Lock duration vs. job timeout:** a popped job holds a peek-lock on its message. Set the queue's **lock duration** in Azure (max 5 minutes) longer than your job's `timeout`. If a job outlives its lock, Azure redelivers the message and completing the original fails. `release($delay)` abandons the message immediately, because Azure controls redelivery and the delay is not applied.
+
+### Errors and retries
+
+Failed requests throw `Marmanik\AzureServiceBus\Exceptions\AzureServiceBusException`. Only transient failures are retried (connection errors, HTTP 429 and 503), up to `retries` times with `retry_delay_ms` between attempts. Other errors are raised immediately, so a send is never repeated after an ambiguous server error.
+
+### Sovereign clouds
+
+A connection string endpoint such as `sb://my-ns.servicebus.usgovcloudapi.net/` is used as-is. With individual parameters, set `AZURE_SERVICE_BUS_NAMESPACE` to the fully qualified host (for example `my-ns.servicebus.chinacloudapi.cn`) instead of the bare namespace name.
 
 ## Job Failure
 

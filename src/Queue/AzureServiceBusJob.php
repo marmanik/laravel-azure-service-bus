@@ -14,6 +14,7 @@ use Marmanik\AzureServiceBus\ReceivedMessage;
 class AzureServiceBusJob extends Job implements JobContract
 {
     private readonly AzureServiceBusClient $client;
+
     private readonly ReceivedMessage $receivedMessage;
 
     public function __construct(

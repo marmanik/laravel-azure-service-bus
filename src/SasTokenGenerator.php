@@ -15,13 +15,13 @@ class SasTokenGenerator
 
     public function generate(?string $resourceUri = null): string
     {
-        $resourceUri ??= "https://{$this->namespace}.servicebus.windows.net/";
+        $resourceUri ??= 'https://'.AzureServiceBusClient::hostFor($this->namespace).'/';
 
         $encodedUri = strtolower(rawurlencode(strtolower($resourceUri)));
         $expiry = time() + $this->tokenTtl;
         $stringToSign = "{$encodedUri}\n{$expiry}";
         $signature = base64_encode(hash_hmac('sha256', $stringToSign, $this->sasKey, true));
 
-        return "SharedAccessSignature sr={$encodedUri}&sig=" . rawurlencode($signature) . "&se={$expiry}&skn={$this->sasKeyName}";
+        return "SharedAccessSignature sr={$encodedUri}&sig=".rawurlencode($signature)."&se={$expiry}&skn={$this->sasKeyName}";
     }
 }

@@ -13,7 +13,7 @@ class AzureServiceBusServiceProvider extends ServiceProvider
     public function register(): void
     {
         $this->mergeConfigFrom(
-            __DIR__ . '/../config/azure-service-bus.php',
+            __DIR__.'/../config/azure-service-bus.php',
             'azure-service-bus',
         );
 
@@ -24,10 +24,10 @@ class AzureServiceBusServiceProvider extends ServiceProvider
     {
         if ($this->app->runningInConsole()) {
             $this->publishes([
-                __DIR__ . '/../config/azure-service-bus.php' => config_path('azure-service-bus.php'),
+                __DIR__.'/../config/azure-service-bus.php' => config_path('azure-service-bus.php'),
             ], 'azure-service-bus-config');
         }
 
-        Queue::addConnector('azure-service-bus', fn () => new AzureServiceBusConnector());
+        Queue::addConnector('azure-service-bus', fn () => new AzureServiceBusConnector);
     }
 }

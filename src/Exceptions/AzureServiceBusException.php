@@ -28,9 +28,23 @@ class AzureServiceBusException extends Exception
         return new self("Failed to delete message '{$messageId}' with lock '{$lockToken}' from '{$queue}'");
     }
 
+    public static function abandonFailed(string $queue, string $messageId, string $lockToken): self
+    {
+        return new self("Failed to abandon message '{$messageId}' with lock '{$lockToken}' on '{$queue}'");
+    }
+
+    public static function renewLockFailed(string $location): self
+    {
+        return new self("Failed to renew message lock at '{$location}'");
+    }
+
+    public static function invalidLockLocation(): self
+    {
+        return new self('Cannot renew lock: the message must have an HTTPS Location URL in the configured Service Bus namespace.');
+    }
+
     public static function missingConfiguration(string $key): self
     {
         return new self("Missing Azure Service Bus configuration: '{$key}'");
     }
-
 }
