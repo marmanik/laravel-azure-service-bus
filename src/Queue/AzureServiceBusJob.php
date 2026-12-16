@@ -85,20 +85,14 @@ class AzureServiceBusJob extends Job implements JobContract
 
         parent::delete();
 
-        $messageId = $this->receivedMessage->getMessageId() ?? '';
-        $lockToken = $this->receivedMessage->getLockToken();
-
-        $this->client->completeMessage($this->queue, $messageId, $lockToken);
+        $this->client->completeReceivedMessage($this->queue, $this->receivedMessage);
     }
 
     public function release($delay = 0): void
     {
         parent::release($delay);
 
-        $messageId = $this->receivedMessage->getMessageId() ?? '';
-        $lockToken = $this->receivedMessage->getLockToken();
-
-        $this->client->abandonMessage($this->queue, $messageId, $lockToken);
+        $this->client->abandonReceivedMessage($this->queue, $this->receivedMessage);
     }
 
     /**

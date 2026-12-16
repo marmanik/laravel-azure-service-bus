@@ -8,9 +8,9 @@ use Exception;
 
 class AzureServiceBusException extends Exception
 {
-    public static function connectionFailed(string $reason): self
+    public static function connectionFailed(string $reason, ?\Throwable $previous = null): self
     {
-        return new self("Azure Service Bus connection failed: {$reason}");
+        return new self("Azure Service Bus connection failed: {$reason}", 0, $previous);
     }
 
     public static function sendFailed(string $queue, int $statusCode, string $body): self

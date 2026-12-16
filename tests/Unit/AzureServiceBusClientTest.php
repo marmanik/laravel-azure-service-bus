@@ -2,6 +2,7 @@
 
 declare(strict_types=1);
 
+use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Support\Facades\Http;
 use Marmanik\AzureServiceBus\AzureServiceBusClient;
 use Marmanik\AzureServiceBus\Exceptions\AzureServiceBusException;
@@ -282,4 +283,139 @@ it('abandons a subscription message', function () {
     $client->abandonSubscriptionMessage('topic', 'sub', 'msg-1', 'lock-1');
 
     Http::assertSent(fn ($request) => $request->method() === 'PUT');
+});
+
+const READ_TIMEOUT = 'cURL error 28: Operation timed out after 30001 milliseconds with 0 bytes received';
+const CONNECT_REFUSED = 'cURL error 7: Failed to connect to test-namespace.servicebus.windows.net port 443';
+
+it('does not retry a send whose response timed out', function () {
+    Http::fakeSequence()
+        ->pushFailedConnection(READ_TIMEOUT)
+        ->push('', 201);
+
+    $client = new AzureServiceBusClient('test-namespace', 'TestKey', 'secret', retries: 3, retryDelayMs: 0);
+
+    expect(fn () => $client->sendToQueue('q', ServiceBusMessage::create('{}')))
+        ->toThrow(AzureServiceBusException::class);
+});
+
+it('retries a send that never reached Azure', function () {
+    Http::fakeSequence()
+        ->pushFailedConnection(CONNECT_REFUSED)
+        ->push('', 201);
+
+    $client = new AzureServiceBusClient('test-namespace', 'TestKey', 'secret', retries: 3, retryDelayMs: 0);
+    $client->sendToQueue('q', ServiceBusMessage::create('{}'));
+
+    Http::assertSent(fn ($request) => $request->method() === 'POST');
+});
+
+it('does not retry receiveAndDelete or complete after a response timeout', function (Closure $call) {
+    Http::fakeSequence()
+        ->pushFailedConnection(READ_TIMEOUT)
+        ->push('{}', 200, ['BrokerProperties' => '{"MessageId":"m","LockToken":"l"}']);
+
+    $client = new AzureServiceBusClient('test-namespace', 'TestKey', 'secret', retries: 3, retryDelayMs: 0);
+
+    expect(fn () => $call($client))->toThrow(AzureServiceBusException::class);
+})->with([
+    'receiveAndDelete' => [fn (AzureServiceBusClient $c) => $c->receiveAndDelete('q')],
+    'completeMessage' => [fn (AzureServiceBusClient $c) => $c->completeMessage('q', 'm', 'l')],
+    'abandonMessage' => [fn (AzureServiceBusClient $c) => $c->abandonMessage('q', 'm', 'l')],
+]);
+
+it('retries a peek-lock after a response timeout', function () {
+    Http::fakeSequence()
+        ->pushFailedConnection(READ_TIMEOUT)
+        ->push('{}', 201, ['BrokerProperties' => '{"MessageId":"m","LockToken":"l"}']);
+
+    $client = new AzureServiceBusClient('test-namespace', 'TestKey', 'secret', retries: 3, retryDelayMs: 0);
+
+    expect($client->peekLock('q')?->getMessageId())->toBe('m');
+});
+
+it('wraps connection failures in AzureServiceBusException', function () {
+    Http::fake(['*' => Http::failedConnection()]);
+
+    $client = new AzureServiceBusClient('test-namespace', 'TestKey', 'secret', retries: 1, retryDelayMs: 0);
+
+    try {
+        $client->getMessageCount('q');
+        $this->fail('Expected AzureServiceBusException');
+    } catch (AzureServiceBusException $e) {
+        expect($e->getPrevious())->toBeInstanceOf(ConnectionException::class);
+    }
+});
+
+it('treats retries as retries after the first attempt', function () {
+    Http::fakeSequence()
+        ->push('Server Busy', 503)
+        ->push('', 201);
+
+    $client = new AzureServiceBusClient('test-namespace', 'TestKey', 'secret', retries: 1, retryDelayMs: 0);
+    $client->sendToQueue('q', ServiceBusMessage::create('{}'));
+
+    Http::assertSentCount(2);
+});
+
+it('makes a single attempt when retries is zero', function () {
+    Http::fakeSequence()
+        ->push('Server Busy', 503)
+        ->push('', 201);
+
+    $client = new AzureServiceBusClient('test-namespace', 'TestKey', 'secret', retries: 0, retryDelayMs: 0);
+
+    expect(fn () => $client->sendToQueue('q', ServiceBusMessage::create('{}')))
+        ->toThrow(AzureServiceBusException::class);
+    Http::assertSentCount(1);
+});
+
+it('renews a lock whose location differs in host case or names port 443', function (string $location) {
+    Http::preventStrayRequests();
+    // Wildcard: Guzzle normalises away the default :443 before matching.
+    Http::fake(['*' => Http::response('', 200)]);
+
+    $client = new AzureServiceBusClient('MyCompany-Bus', 'TestKey', 'secret');
+    $client->renewLock(new ReceivedMessage('{}', [], 'lock-1', lockLocation: $location));
+
+    Http::assertSent(fn ($request) => $request->method() === 'POST');
+})->with([
+    'lower-case host' => ['https://mycompany-bus.servicebus.windows.net/q/messages/42/lock-1'],
+    'explicit port' => ['https://MyCompany-Bus.servicebus.windows.net:443/q/messages/42/lock-1'],
+]);
+
+it('still rejects a lock location on a non-default port', function () {
+    Http::preventStrayRequests();
+    Http::fake();
+    $client = new AzureServiceBusClient('test-namespace', 'TestKey', 'secret');
+    $received = new ReceivedMessage('{}', [], 'lock-1', lockLocation: 'https://test-namespace.servicebus.windows.net:8443/q/messages/42/lock-1');
+
+    expect(fn () => $client->renewLock($received))->toThrow(AzureServiceBusException::class);
+    Http::assertNothingSent();
+});
+
+it('settles a received message through its lock location', function (string $method, string $httpMethod) {
+    $location = 'https://test-namespace.servicebus.windows.net/q/messages/42/lock-1';
+    Http::preventStrayRequests();
+    Http::fake([$location => Http::response('', 200)]);
+
+    $client = new AzureServiceBusClient('test-namespace', 'TestKey', 'secret');
+    // No MessageId: only Azure's Location can address this message.
+    $client->{$method}('q', new ReceivedMessage('{}', ['SequenceNumber' => 42], 'lock-1', lockLocation: $location));
+
+    Http::assertSent(fn ($request) => $request->url() === $location && $request->method() === $httpMethod);
+})->with([
+    'complete' => ['completeReceivedMessage', 'DELETE'],
+    'abandon' => ['abandonReceivedMessage', 'PUT'],
+]);
+
+it('falls back to the sequence number when a received message has no location or MessageId', function () {
+    $url = 'https://test-namespace.servicebus.windows.net/q/messages/42/lock-1';
+    Http::preventStrayRequests();
+    Http::fake([$url => Http::response('', 200)]);
+
+    $client = new AzureServiceBusClient('test-namespace', 'TestKey', 'secret');
+    $client->completeReceivedMessage('q', new ReceivedMessage('{}', ['SequenceNumber' => 42], 'lock-1'));
+
+    Http::assertSent(fn ($request) => $request->url() === $url && $request->method() === 'DELETE');
 });

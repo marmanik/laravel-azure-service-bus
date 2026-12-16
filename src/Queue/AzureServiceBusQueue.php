@@ -127,8 +127,14 @@ class AzureServiceBusQueue extends Queue implements QueueContract
     {
         $decoded = json_decode($payload, true);
 
-        if (is_array($decoded) && ! empty($decoded['uuid'] ?? $decoded['id'] ?? null)) {
-            return (string) ($decoded['uuid'] ?? $decoded['id']);
+        if (is_array($decoded)) {
+            foreach (['uuid', 'id'] as $key) {
+                $value = $decoded[$key] ?? null;
+
+                if ((is_string($value) && $value !== '') || is_int($value)) {
+                    return (string) $value;
+                }
+            }
         }
 
         return (string) Str::uuid();

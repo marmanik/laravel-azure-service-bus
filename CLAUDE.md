@@ -23,6 +23,8 @@ vendor/bin/pest --filter "pushes a job"   # run a single test
 
 CI (`.github/workflows/run-tests.yml`) runs Pint and Pest across PHP 8.2–8.4 × Laravel 11–13. PHP 8.2 is excluded for Laravel 13. When you add support for a new Laravel version, update `composer.json` (the `illuminate/*` packages, `orchestra/testbench`, the Pest plugins), the CI matrix, `README.md` and `CHANGELOG.md` together.
 
+CI uses Composer 2.11. The Laravel 11 jobs apply a temporary, framework-only advisory blocking exception for compatibility testing because Laravel 11 is end of life. Audit reporting stays enabled. Keep this exception in the workflow, not the package's `composer.json`, and keep blocking enabled for other dependencies and Laravel versions.
+
 ## Architecture
 
 ```
@@ -44,10 +46,11 @@ config/azure-service-bus.php          env-driven config (connection string OR na
 ### Key behaviours
 
 - **Config resolution.** Credentials come from either a connection string (`Endpoint=sb://…;SharedAccessKeyName=…;SharedAccessKey=…`) or `namespace` + `sas_key_name` + `sas_key`. The connector checks, in order: `connection_string` in the queue connection config, then explicit namespace/SAS keys, then the package config through `AzureServiceBusClient::fromConfig()`. Timeout, retry and token-lifetime options apply on every path. The connector falls back from the connection config to the package config.
-- **HTTP.** Every request builds a fresh SAS token. Retries use `throw: false` and only cover connection errors and 429/503, so the client's own `AzureServiceBusException` checks run. Do not retry 500s or other 4xx responses, because retrying a send can duplicate the message. Long-poll receives use an HTTP timeout of the receive timeout plus 10s. The base URL is `https://{host}`, where `hostFor()` maps a bare namespace to `*.servicebus.windows.net` and leaves a full host (sovereign clouds) unchanged.
+- **HTTP.** Every request builds a fresh SAS token and runs through `guard()`, which turns `ConnectionException` into `AzureServiceBusException::connectionFailed`. Retries use `throw: false`, and `retries + 1` is the total number of attempts. 429/503 are always retried. Connection errors are always retried for calls marked `safeToRepeat` (counts, peek-lock, renewLock). Sends, `receiveAndDelete`, complete and abandon are retried only on connect-phase failures (`failedBeforeSending()`), because a read timeout may mean Azure already acted. Do not retry 500s or other 4xx responses. A lock `Location` must pass `isOwnUrl()` before the SAS token is sent to it.
+- **Settling queue jobs.** `AzureServiceBusJob` completes and abandons through `completeReceivedMessage()` / `abandonReceivedMessage()`, which use Azure's `Location` URL. They fall back to MessageId, then SequenceNumber, so messages without a MessageId still work. Long-poll receives use an HTTP timeout of the receive timeout plus 10s. The base URL is `https://{host}`, where `hostFor()` maps a bare namespace to `*.servicebus.windows.net` and leaves a full host (sovereign clouds) unchanged.
 - **Scheduled times.** `withScheduledEnqueueTime()` converts to UTC before formatting. Keep that conversion.
 - **Queue push.** The Laravel payload JSON is sent as the message body. `MessageId` is the payload's `uuid` (or `id`, or a new UUID). `later()` sets `ScheduledEnqueueTimeUtc` instead of using a delay queue.
-- **Queue pop.** Uses **peek-lock**. `delete()` → `completeMessage`. `release()` → `abandonMessage`, so redelivery is controlled by Azure, which ignores the `$delay`. `attempts()` comes from Azure's `DeliveryCount`.
+- **Queue pop.** Uses **peek-lock**. `delete()` → `completeReceivedMessage`. `release()` → `abandonReceivedMessage`, so redelivery is controlled by Azure, which ignores the `$delay`. `attempts()` comes from Azure's `DeliveryCount`.
 - **Foreign messages.** `AzureServiceBusJob::payload()` guarantees that the `job` and `data` keys exist. Messages produced outside Laravel would otherwise crash the worker.
 - **`fail()`.** Completes the message on Azure, then logs to `failed_jobs`. Duplicate-key (SQLSTATE 23000) errors on `failed_jobs` from redelivered messages are swallowed on purpose. There is **no** dead-lettering on failure, because it was removed deliberately (see git history / CHANGELOG).
 - **Sizes.** `size()` / `pendingSize()` read `ActiveMessageCount` and `delayedSize()` reads `ScheduledMessageCount`, both parsed from the queue's Atom XML description. `reservedSize()` returns 0 and `creationTimeOfOldestPendingJob()` returns null because Azure doesn't expose them.

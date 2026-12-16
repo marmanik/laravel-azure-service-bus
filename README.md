@@ -153,6 +153,10 @@ if ($received !== null) {
 ```php
 if ($received !== null) {
     AzureServiceBus::renewLock($received);
+
+    // Settle through Azure's own lock URL; this also works for messages without a MessageId
+    AzureServiceBus::completeReceivedMessage('orders', $received);
+    // or AzureServiceBus::abandonReceivedMessage('orders', $received);
 }
 ```
 
@@ -253,7 +257,13 @@ Jobs implement the full Laravel job lifecycle including automatic retries, `dele
 
 ### Errors and retries
 
-Failed requests throw `Marmanik\AzureServiceBus\Exceptions\AzureServiceBusException`. Only transient failures are retried (connection errors, HTTP 429 and 503), up to `retries` times with `retry_delay_ms` between attempts. Other errors are raised immediately, so a send is never repeated after an ambiguous server error.
+Failed requests throw `Marmanik\AzureServiceBus\Exceptions\AzureServiceBusException`, including network failures. The original `ConnectionException` is available through `getPrevious()`. A request is retried up to `retries` times after the first attempt, with `retry_delay_ms` between attempts. `retries = 0` means a single attempt. Only failures that are safe to repeat are retried:
+
+- HTTP 429 and 503, which Azure returns when it did not process the request.
+- Connection errors that happened before the request was sent: DNS, connection refused, TLS handshake, or connect timeout.
+- Any connection error on operations that are safe to repeat: queue counts, peek-lock receives and `renewLock()`.
+
+A response timeout on a send, `receiveAndDelete()`, complete or abandon is **not** retried, because Azure may already have acted on the request. Retrying could enqueue a message twice, lose a message, or report a completed message as failed. Other errors are raised immediately.
 
 ### Sovereign clouds
 

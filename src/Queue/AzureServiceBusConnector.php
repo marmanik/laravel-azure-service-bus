@@ -30,7 +30,7 @@ class AzureServiceBusConnector implements ConnectorInterface
                 ...$options,
             );
         } else {
-            $client = AzureServiceBusClient::fromConfig();
+            $client = AzureServiceBusClient::fromConfig($options);
         }
 
         $defaultQueue = $config['queue'] ?? config('azure-service-bus.default_queue', 'default');

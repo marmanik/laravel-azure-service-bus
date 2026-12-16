@@ -163,3 +163,56 @@ it('uses the queue connection timeout when configured with a connection string',
 
     expect($timeouts)->toBe([12]);
 });
+
+it('uses the queue connection timeout when credentials come from the package config', function () {
+    $timeouts = [];
+    Http::fake(function ($request, $options) use (&$timeouts) {
+        $timeouts[] = $options['timeout'];
+
+        return Http::response('', 201);
+    });
+
+    azureConnection('azure-pkg-test', [
+        'namespace' => null,
+        'sas_key_name' => null,
+        'sas_key' => null,
+        'timeout' => 90,
+    ])->pushRaw('{}', 'test-queue');
+
+    expect($timeouts)->toBe([90]);
+});
+
+it('chooses the message id from uuid, then id, ignoring unusable values', function (string $payload, ?string $expected) {
+    Http::fake(['*' => Http::response('', 201)]);
+
+    $id = azureConnection('azure-id-test')->pushRaw($payload, 'test-queue');
+
+    $expected === null
+        ? expect(Str::isUuid($id))->toBeTrue()
+        : expect($id)->toBe($expected);
+})->with([
+    'uuid' => ['{"uuid":"u-1","id":"abc"}', 'u-1'],
+    'empty uuid falls back to id' => ['{"uuid":"","id":"abc"}', 'abc'],
+    'integer id' => ['{"id":7}', '7'],
+    'array uuid is ignored' => ['{"uuid":[1]}', null],
+]);
+
+it('completes and abandons popped jobs through the lock location', function (string $action, string $httpMethod) {
+    $location = 'https://test-namespace.servicebus.windows.net/test-queue/messages/42/lock-1';
+    Http::preventStrayRequests();
+    Http::fake([
+        'https://test-namespace.servicebus.windows.net/test-queue/messages/head*' => Http::response('{"foreign":true}', 201, [
+            'Location' => $location,
+            'BrokerProperties' => '{"SequenceNumber":42,"LockToken":"lock-1","DeliveryCount":1}',
+        ]),
+        $location => Http::response('', 200),
+    ]);
+
+    $job = azureConnection('azure-settle-test')->pop('test-queue');
+    $action === 'delete' ? $job->delete() : $job->release();
+
+    Http::assertSent(fn (Request $request) => $request->url() === $location && $request->method() === $httpMethod);
+})->with([
+    'delete' => ['delete', 'DELETE'],
+    'release' => ['release', 'PUT'],
+]);

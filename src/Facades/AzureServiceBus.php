@@ -16,6 +16,8 @@ use Marmanik\AzureServiceBus\ServiceBusMessage;
  * @method static ReceivedMessage|null peekLock(string $queue, int $timeout = 30)
  * @method static void completeMessage(string $queue, string $messageId, string $lockToken)
  * @method static void abandonMessage(string $queue, string $messageId, string $lockToken)
+ * @method static void completeReceivedMessage(string $entityPath, ReceivedMessage $message)
+ * @method static void abandonReceivedMessage(string $entityPath, ReceivedMessage $message)
  * @method static ReceivedMessage|null receiveFromSubscription(string $topic, string $sub, int $timeout = 30)
  * @method static void renewLock(ReceivedMessage $message)
  * @method static int getMessageCount(string $queue)

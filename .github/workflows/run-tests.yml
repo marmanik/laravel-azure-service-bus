@@ -35,12 +35,23 @@ jobs:
         uses: shivammathur/setup-php@v2
         with:
           php-version: ${{ matrix.php }}
+          tools: composer:2.11
           extensions: dom, curl, libxml, mbstring, zip, pcntl, pdo, sqlite, pdo_sqlite
           coverage: none
 
+      - name: Allow Laravel 11 for legacy compatibility tests
+        if: matrix.laravel == '11.*'
+        # Laravel 11 is EOL. Allow only this framework major in the disposable
+        # test runner; keep its advisories visible and block other unsafe packages.
+        run: >-
+          composer config --json policy.advisories.ignore
+          '{"laravel/framework":{"constraint":"^11.0","on-audit":false,"reason":"Laravel 11 compatibility tests only; not a production dependency exception."}}'
+
       - name: Install dependencies
+        env:
+          COMPOSER_NO_AUDIT: '0'
         run: |
-          composer require "laravel/framework:${{ matrix.laravel }}" "orchestra/testbench:${{ matrix.testbench }}" --no-interaction --no-update
+          composer require --dev "laravel/framework:${{ matrix.laravel }}" "orchestra/testbench:${{ matrix.testbench }}" --no-interaction --no-update
           composer update --prefer-dist --no-interaction
 
       - name: Run Pint

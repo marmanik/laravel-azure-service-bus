@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Marmanik\AzureServiceBus;
 
+use GuzzleHttp\Exception\ConnectException;
 use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Http\Client\PendingRequest;
 use Illuminate\Http\Client\RequestException;
@@ -48,14 +49,21 @@ class AzureServiceBusClient
         $this->baseUrl = 'https://'.self::hostFor($namespace);
     }
 
-    public static function fromConfig(): self
+    /**
+     * Build a client from the package config. $options (tokenTtl, timeout,
+     * retries, retryDelayMs) override the matching config values, so a queue
+     * connection can tune them while sharing the package credentials.
+     *
+     * @param  array{tokenTtl?: int, timeout?: int, retries?: int, retryDelayMs?: int}  $options
+     */
+    public static function fromConfig(array $options = []): self
     {
-        $options = [
+        $options = array_merge([
             'tokenTtl' => (int) config('azure-service-bus.sas_token_ttl', 3600),
             'timeout' => (int) config('azure-service-bus.timeout', 30),
             'retries' => (int) config('azure-service-bus.retries', 3),
             'retryDelayMs' => (int) config('azure-service-bus.retry_delay_ms', 1000),
-        ];
+        ], array_intersect_key($options, array_flip(['tokenTtl', 'timeout', 'retries', 'retryDelayMs'])));
 
         $connectionString = config('azure-service-bus.connection_string');
 
@@ -152,36 +160,66 @@ class AzureServiceBusClient
         $this->sendMessage("{$this->baseUrl}/{$topic}/messages", $topic, $message);
     }
 
+    /**
+     * Destructive read. Never retried after the request may have reached
+     * Azure: a lost response would otherwise delete one message and return
+     * the next.
+     */
     public function receiveAndDelete(string $queue, int $timeout = 30): ?ReceivedMessage
     {
         $url = "{$this->baseUrl}/{$queue}/messages/head?timeout={$timeout}";
 
-        return $this->receive($queue, $this->httpClient($this->longPollTimeout($timeout))->delete($url));
+        return $this->receive($queue, $this->guard(
+            fn () => $this->httpClient($this->longPollTimeout($timeout))->delete($url),
+        ));
     }
 
     public function peekLock(string $queue, int $timeout = 30): ?ReceivedMessage
     {
         $url = "{$this->baseUrl}/{$queue}/messages/head?timeout={$timeout}";
 
-        return $this->receive($queue, $this->httpClient($this->longPollTimeout($timeout))->post($url, []));
+        // A repeated peek-lock only locks another message; the first one is
+        // released when its lock expires, so retrying is safe.
+        return $this->receive($queue, $this->guard(
+            fn () => $this->httpClient($this->longPollTimeout($timeout), safeToRepeat: true)->post($url, []),
+        ));
     }
 
     public function completeMessage(string $queue, string $messageId, string $lockToken): void
     {
-        $response = $this->httpClient()->delete($this->lockedMessageUrl($queue, $messageId, $lockToken));
-
-        if (! $response->successful()) {
-            throw AzureServiceBusException::deleteFailed($queue, $messageId, $lockToken);
-        }
+        $this->settle('DELETE', $this->lockedMessageUrl($queue, $messageId, $lockToken))
+            ?: throw AzureServiceBusException::deleteFailed($queue, $messageId, $lockToken);
     }
 
     public function abandonMessage(string $queue, string $messageId, string $lockToken): void
     {
-        $response = $this->httpClient()->put($this->lockedMessageUrl($queue, $messageId, $lockToken), []);
+        $this->settle('PUT', $this->lockedMessageUrl($queue, $messageId, $lockToken))
+            ?: throw AzureServiceBusException::abandonFailed($queue, $messageId, $lockToken);
+    }
 
-        if (! $response->successful()) {
-            throw AzureServiceBusException::abandonFailed($queue, $messageId, $lockToken);
-        }
+    /**
+     * Complete a received message using Azure's own lock URL (its `Location`),
+     * falling back to MessageId / SequenceNumber when there is none. Works for
+     * messages without a MessageId, which the explicit-id form cannot address.
+     *
+     * @param  string  $entityPath  Queue name, or "{topic}/subscriptions/{sub}".
+     */
+    public function completeReceivedMessage(string $entityPath, ReceivedMessage $message): void
+    {
+        $this->settle('DELETE', $this->receivedMessageUrl($entityPath, $message))
+            ?: throw AzureServiceBusException::deleteFailed($entityPath, $this->messageReference($message), $message->getLockToken());
+    }
+
+    /**
+     * Abandon a received message using Azure's own lock URL; see
+     * completeReceivedMessage().
+     *
+     * @param  string  $entityPath  Queue name, or "{topic}/subscriptions/{sub}".
+     */
+    public function abandonReceivedMessage(string $entityPath, ReceivedMessage $message): void
+    {
+        $this->settle('PUT', $this->receivedMessageUrl($entityPath, $message))
+            ?: throw AzureServiceBusException::abandonFailed($entityPath, $this->messageReference($message), $message->getLockToken());
     }
 
     /**
@@ -195,11 +233,11 @@ class AzureServiceBusClient
         $location = $message->getLockLocation();
 
         // Never send the namespace's SAS token to a different origin.
-        if ($location === null || ! str_starts_with($location, $this->baseUrl.'/')) {
+        if ($location === null || ! $this->isOwnUrl($location)) {
             throw AzureServiceBusException::invalidLockLocation();
         }
 
-        $response = $this->httpClient()->send('POST', $location);
+        $response = $this->guard(fn () => $this->httpClient(safeToRepeat: true)->send('POST', $location));
 
         if (! $response->successful()) {
             throw AzureServiceBusException::renewLockFailed($location);
@@ -210,28 +248,46 @@ class AzureServiceBusClient
     {
         $url = "{$this->baseUrl}/{$topic}/subscriptions/{$sub}/messages/head?timeout={$timeout}";
 
-        return $this->receive(
-            "{$topic}/subscriptions/{$sub}",
-            $this->httpClient($this->longPollTimeout($timeout))->post($url, []),
-        );
+        return $this->receive("{$topic}/subscriptions/{$sub}", $this->guard(
+            fn () => $this->httpClient($this->longPollTimeout($timeout), safeToRepeat: true)->post($url, []),
+        ));
     }
 
     public function completeSubscriptionMessage(string $topic, string $sub, string $msgId, string $lockToken): void
     {
-        $response = $this->httpClient()->delete($this->lockedMessageUrl("{$topic}/subscriptions/{$sub}", $msgId, $lockToken));
-
-        if (! $response->successful()) {
-            throw AzureServiceBusException::deleteFailed("{$topic}/subscriptions/{$sub}", $msgId, $lockToken);
-        }
+        $this->settle('DELETE', $this->lockedMessageUrl("{$topic}/subscriptions/{$sub}", $msgId, $lockToken))
+            ?: throw AzureServiceBusException::deleteFailed("{$topic}/subscriptions/{$sub}", $msgId, $lockToken);
     }
 
     public function abandonSubscriptionMessage(string $topic, string $sub, string $msgId, string $lockToken): void
     {
-        $response = $this->httpClient()->put($this->lockedMessageUrl("{$topic}/subscriptions/{$sub}", $msgId, $lockToken), []);
+        $this->settle('PUT', $this->lockedMessageUrl("{$topic}/subscriptions/{$sub}", $msgId, $lockToken))
+            ?: throw AzureServiceBusException::abandonFailed("{$topic}/subscriptions/{$sub}", $msgId, $lockToken);
+    }
 
-        if (! $response->successful()) {
-            throw AzureServiceBusException::abandonFailed("{$topic}/subscriptions/{$sub}", $msgId, $lockToken);
+    /**
+     * Complete (DELETE) or abandon (PUT) a locked message. Not safe to repeat:
+     * a second call after a lost response fails because the lock is gone.
+     */
+    private function settle(string $method, string $url): bool
+    {
+        return $this->guard(fn () => $this->httpClient()->send($method, $url))->successful();
+    }
+
+    private function receivedMessageUrl(string $entityPath, ReceivedMessage $message): string
+    {
+        $location = $message->getLockLocation();
+
+        if ($location !== null && $this->isOwnUrl($location)) {
+            return $location;
         }
+
+        return $this->lockedMessageUrl($entityPath, $this->messageReference($message), $message->getLockToken());
+    }
+
+    private function messageReference(ReceivedMessage $message): string
+    {
+        return $message->getMessageId() ?? (string) ($message->getSequenceNumber() ?? '');
     }
 
     private function receive(string $source, Response $response): ?ReceivedMessage
@@ -259,7 +315,7 @@ class AzureServiceBusClient
 
     private function queueDescription(string $queue): ?\SimpleXMLElement
     {
-        $response = $this->httpClient()->get("{$this->baseUrl}/{$queue}");
+        $response = $this->guard(fn () => $this->httpClient(safeToRepeat: true)->get("{$this->baseUrl}/{$queue}"));
 
         if (! $response->successful()) {
             return null;
@@ -292,10 +348,10 @@ class AzureServiceBusClient
             $headers[$key] = $value;
         }
 
-        $response = $this->httpClient()
+        $response = $this->guard(fn () => $this->httpClient()
             ->withHeaders($headers)
             ->withBody($message->getBody(), $message->getContentType())
-            ->post($url);
+            ->post($url));
 
         if (! $response->successful()) {
             throw AzureServiceBusException::sendFailed($destination, $response->status(), $response->body());
@@ -335,28 +391,92 @@ class AzureServiceBusClient
      * can handle it, and is never retried — retrying a 500 on send could
      * enqueue the same message twice.
      */
-    private function httpClient(?int $timeout = null): PendingRequest
+    private function httpClient(?int $timeout = null, bool $safeToRepeat = false): PendingRequest
     {
         $token = $this->tokenGenerator->generate($this->baseUrl);
 
         return Http::withHeaders(['Authorization' => $token])
             ->timeout($timeout ?? $this->timeout)
             ->retry(
-                max(1, $this->retries),
+                // `retries` counts retries; Laravel counts total attempts.
+                max(0, $this->retries) + 1,
                 $this->retryDelayMs,
-                fn (?Throwable $e) => self::isRetryable($e),
+                fn (?Throwable $e) => self::isRetryable($e, $safeToRepeat),
                 throw: false,
             );
     }
 
-    private static function isRetryable(?Throwable $e): bool
+    /**
+     * Run a request and surface transport failures as AzureServiceBusException,
+     * so callers only ever have to catch the package's own exception type.
+     *
+     * @param  \Closure(): Response  $request
+     */
+    private function guard(\Closure $request): Response
+    {
+        try {
+            return $request();
+        } catch (ConnectionException $e) {
+            throw AzureServiceBusException::connectionFailed($e->getMessage(), $e);
+        }
+    }
+
+    /**
+     * @param  bool  $safeToRepeat  True when running the request twice has no
+     *                              extra effect (reads, peek-lock receives, lock
+     *                              renewal). Otherwise a connection error is only
+     *                              retried when the request never reached Azure.
+     */
+    private static function isRetryable(?Throwable $e, bool $safeToRepeat): bool
     {
         if ($e instanceof ConnectionException) {
-            return true;
+            return $safeToRepeat || self::failedBeforeSending($e);
         }
 
         return $e instanceof RequestException
             && in_array($e->response->status(), self::RETRYABLE_STATUSES, true);
+    }
+
+    /**
+     * True when the connection failed before the request was sent (DNS, TCP
+     * connect, TLS handshake, connect timeout). A read timeout is excluded:
+     * Azure may already have enqueued, deleted or completed the message.
+     */
+    private static function failedBeforeSending(ConnectionException $e): bool
+    {
+        $previous = $e->getPrevious();
+        $errno = $previous instanceof ConnectException && method_exists($previous, 'getHandlerContext')
+            ? ($previous->getHandlerContext()['errno'] ?? null)
+            : null;
+
+        if ($errno === null && preg_match('/cURL error (\d+)/', $e->getMessage(), $matches)) {
+            $errno = (int) $matches[1];
+        }
+
+        // 6: resolve host, 7: connect, 35: TLS handshake.
+        if (in_array($errno, [6, 7, 35], true)) {
+            return true;
+        }
+
+        // 28 covers both connect and transfer timeouts; only the first is safe.
+        return $errno === 28 && str_contains($e->getMessage(), 'Connection timed out');
+    }
+
+    /**
+     * True when $url points at this client's namespace over HTTPS, so the SAS
+     * token may be sent to it. Host is compared case-insensitively and an
+     * explicit default port (443) is accepted.
+     */
+    private function isOwnUrl(string $url): bool
+    {
+        $parts = parse_url($url);
+
+        if ($parts === false || strtolower($parts['scheme'] ?? '') !== 'https') {
+            return false;
+        }
+
+        return strcasecmp($parts['host'] ?? '', self::hostFor($this->namespace)) === 0
+            && in_array($parts['port'] ?? 443, [443], true);
     }
 
     /**
