@@ -4,8 +4,10 @@ declare(strict_types=1);
 
 namespace Marmanik\AzureServiceBus\Queue;
 
+use Carbon\Carbon;
 use Illuminate\Contracts\Queue\Queue as QueueContract;
 use Illuminate\Queue\Queue;
+use Illuminate\Support\Str;
 use Marmanik\AzureServiceBus\AzureServiceBusClient;
 use Marmanik\AzureServiceBus\ServiceBusMessage;
 
@@ -56,8 +58,7 @@ class AzureServiceBusQueue extends Queue implements QueueContract
 
     public function pushRaw($payload, $queue = null, array $options = []): mixed
     {
-        $decoded = json_decode($payload, true);
-        $messageId = $decoded['uuid'] ?? $decoded['id'] ?? (string) \Illuminate\Support\Str::uuid();
+        $messageId = $this->messageIdFor($payload);
 
         $message = ServiceBusMessage::create($payload)
             ->withMessageId($messageId);
@@ -103,11 +104,10 @@ class AzureServiceBusQueue extends Queue implements QueueContract
 
     private function pushDelayed(mixed $delay, string $payload, string $queue): mixed
     {
-        $decoded = json_decode($payload, true);
-        $messageId = $decoded['uuid'] ?? $decoded['id'] ?? (string) \Illuminate\Support\Str::uuid();
+        $messageId = $this->messageIdFor($payload);
 
         $availableAt = $this->availableAt($delay);
-        $scheduledTime = \Carbon\Carbon::createFromTimestamp($availableAt);
+        $scheduledTime = Carbon::createFromTimestamp($availableAt, 'UTC');
 
         $message = ServiceBusMessage::create($payload)
             ->withMessageId($messageId)
@@ -116,5 +116,21 @@ class AzureServiceBusQueue extends Queue implements QueueContract
         $this->client->sendToQueue($queue, $message);
 
         return $messageId;
+    }
+
+    /**
+     * Use the Laravel payload's UUID as the Service Bus MessageId so the two
+     * correlate (and duplicate detection works); fall back to a new UUID for
+     * raw payloads that are not Laravel job JSON.
+     */
+    private function messageIdFor(string $payload): string
+    {
+        $decoded = json_decode($payload, true);
+
+        if (is_array($decoded) && ! empty($decoded['uuid'] ?? $decoded['id'] ?? null)) {
+            return (string) ($decoded['uuid'] ?? $decoded['id']);
+        }
+
+        return (string) Str::uuid();
     }
 }

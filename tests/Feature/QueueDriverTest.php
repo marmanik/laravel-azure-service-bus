@@ -2,8 +2,11 @@
 
 declare(strict_types=1);
 
+use Carbon\Carbon;
+use Illuminate\Http\Client\Request;
 use Illuminate\Queue\QueueManager;
 use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Str;
 use Marmanik\AzureServiceBus\Queue\AzureServiceBusJob;
 use Marmanik\AzureServiceBus\Queue\AzureServiceBusQueue;
 
@@ -11,11 +14,11 @@ it('registers the azure-service-bus queue connector', function () {
     $manager = app(QueueManager::class);
 
     config()->set('queue.connections.azure-test', [
-        'driver'      => 'azure-service-bus',
-        'queue'       => 'test-queue',
-        'namespace'   => 'test-namespace',
+        'driver' => 'azure-service-bus',
+        'queue' => 'test-queue',
+        'namespace' => 'test-namespace',
         'sas_key_name' => 'TestKeyName',
-        'sas_key'     => 'dGVzdC1rZXktdmFsdWU=',
+        'sas_key' => 'dGVzdC1rZXktdmFsdWU=',
     ]);
 
     $connection = $manager->connection('azure-test');
@@ -28,11 +31,11 @@ it('pushes a job to the queue', function () {
     ]);
 
     config()->set('queue.connections.azure-push-test', [
-        'driver'       => 'azure-service-bus',
-        'queue'        => 'test-queue',
-        'namespace'    => 'test-namespace',
+        'driver' => 'azure-service-bus',
+        'queue' => 'test-queue',
+        'namespace' => 'test-namespace',
         'sas_key_name' => 'TestKeyName',
-        'sas_key'      => 'dGVzdC1rZXktdmFsdWU=',
+        'sas_key' => 'dGVzdC1rZXktdmFsdWU=',
     ]);
 
     $manager = app(QueueManager::class);
@@ -52,11 +55,11 @@ it('pops a job from the queue', function () {
     ]);
 
     config()->set('queue.connections.azure-pop-test', [
-        'driver'       => 'azure-service-bus',
-        'queue'        => 'test-queue',
-        'namespace'    => 'test-namespace',
+        'driver' => 'azure-service-bus',
+        'queue' => 'test-queue',
+        'namespace' => 'test-namespace',
         'sas_key_name' => 'TestKeyName',
-        'sas_key'      => 'dGVzdC1rZXktdmFsdWU=',
+        'sas_key' => 'dGVzdC1rZXktdmFsdWU=',
     ]);
 
     $manager = app(QueueManager::class);
@@ -84,11 +87,11 @@ it('reports pending, delayed and reserved sizes', function () {
     ]);
 
     config()->set('queue.connections.azure-size-test', [
-        'driver'       => 'azure-service-bus',
-        'queue'        => 'test-queue',
-        'namespace'    => 'test-namespace',
+        'driver' => 'azure-service-bus',
+        'queue' => 'test-queue',
+        'namespace' => 'test-namespace',
         'sas_key_name' => 'TestKeyName',
-        'sas_key'      => 'dGVzdC1rZXktdmFsdWU=',
+        'sas_key' => 'dGVzdC1rZXktdmFsdWU=',
     ]);
 
     $queue = app(QueueManager::class)->connection('azure-size-test');
@@ -98,4 +101,65 @@ it('reports pending, delayed and reserved sizes', function () {
         ->and($queue->delayedSize())->toBe(3)
         ->and($queue->reservedSize())->toBe(0)
         ->and($queue->creationTimeOfOldestPendingJob())->toBeNull();
+});
+
+function azureConnection(string $name, array $overrides = []): AzureServiceBusQueue
+{
+    config()->set("queue.connections.{$name}", array_merge([
+        'driver' => 'azure-service-bus',
+        'queue' => 'test-queue',
+        'namespace' => 'test-namespace',
+        'sas_key_name' => 'TestKeyName',
+        'sas_key' => 'dGVzdC1rZXktdmFsdWU=',
+    ], $overrides));
+
+    return app(QueueManager::class)->connection($name);
+}
+
+function sentBrokerProperties(Request $request): array
+{
+    return json_decode($request->header('BrokerProperties')[0], true);
+}
+
+it('pushes a raw non-JSON payload with a generated message id', function () {
+    Http::fake(['*' => Http::response('', 201)]);
+
+    $id = azureConnection('azure-raw-test')->pushRaw('plain text', 'test-queue');
+
+    expect(Str::isUuid($id))->toBeTrue();
+    Http::assertSent(fn (Request $request) => sentBrokerProperties($request)['MessageId'] === $id);
+});
+
+it('schedules delayed jobs in UTC regardless of the app timezone', function () {
+    Http::fake(['*' => Http::response('', 201)]);
+    $originalTz = date_default_timezone_get();
+    date_default_timezone_set('Europe/Athens');
+    Carbon::setTestNow(Carbon::create(2026, 1, 1, 10, 0, 0, 'UTC'));
+
+    try {
+        azureConnection('azure-later-test')->later(600, 'App\Jobs\Foo', [], 'test-queue');
+
+        Http::assertSent(fn (Request $request) => sentBrokerProperties($request)['ScheduledEnqueueTimeUtc']
+            === 'Thu, 01 Jan 2026 10:10:00 GMT');
+    } finally {
+        Carbon::setTestNow();
+        date_default_timezone_set($originalTz);
+    }
+});
+
+it('uses the queue connection timeout when configured with a connection string', function () {
+    $timeouts = [];
+    Http::fake(function ($request, $options) use (&$timeouts) {
+        $timeouts[] = $options['timeout'];
+
+        return Http::response('', 201);
+    });
+
+    azureConnection('azure-cs-test', [
+        'namespace' => null,
+        'connection_string' => 'Endpoint=sb://test-namespace.servicebus.windows.net/;SharedAccessKeyName=Key;SharedAccessKey=abc=',
+        'timeout' => 12,
+    ])->pushRaw('{}', 'test-queue');
+
+    expect($timeouts)->toBe([12]);
 });

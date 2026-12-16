@@ -39,10 +39,18 @@ it('sets custom properties', function () {
 });
 
 it('sets scheduled enqueue time', function () {
-    $dt = new \DateTimeImmutable('2024-01-15 10:00:00', new \DateTimeZone('UTC'));
+    $dt = new DateTimeImmutable('2024-01-15 10:00:00', new DateTimeZone('UTC'));
     $message = ServiceBusMessage::create('{}')->withScheduledEnqueueTime($dt);
 
     $props = $message->getBrokerProperties();
     expect($props)->toHaveKey('ScheduledEnqueueTimeUtc');
     expect($props['ScheduledEnqueueTimeUtc'])->toBeString();
+});
+
+it('converts the scheduled enqueue time to UTC', function () {
+    $dt = new DateTimeImmutable('2026-01-01 12:00:00', new DateTimeZone('Europe/Athens'));
+    $message = ServiceBusMessage::create('{}')->withScheduledEnqueueTime($dt);
+
+    expect($message->getBrokerProperties()['ScheduledEnqueueTimeUtc'])
+        ->toBe('Thu, 01 Jan 2026 10:00:00 GMT');
 });

@@ -4,15 +4,37 @@ declare(strict_types=1);
 
 namespace Marmanik\AzureServiceBus;
 
+use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Http\Client\PendingRequest;
+use Illuminate\Http\Client\RequestException;
+use Illuminate\Http\Client\Response;
 use Illuminate\Support\Facades\Http;
 use Marmanik\AzureServiceBus\Exceptions\AzureServiceBusException;
+use Throwable;
 
 class AzureServiceBusClient
 {
+    /**
+     * Seconds added on top of a long-poll receive timeout so the HTTP client
+     * never gives up before Azure answers an empty receive with 204.
+     */
+    private const LONG_POLL_GRACE_SECONDS = 10;
+
+    /**
+     * HTTP statuses Azure returns when a request was NOT processed and can be
+     * safely retried (throttled / server busy).
+     */
+    private const RETRYABLE_STATUSES = [429, 503];
+
     private readonly SasTokenGenerator $tokenGenerator;
+
     private readonly string $baseUrl;
 
+    /**
+     * @param  string  $namespace  Either the namespace name ("my-ns", resolved to
+     *                             my-ns.servicebus.windows.net) or a fully qualified
+     *                             host ("my-ns.servicebus.usgovcloudapi.net").
+     */
     public function __construct(
         private readonly string $namespace,
         private readonly string $sasKeyName,
@@ -23,25 +45,22 @@ class AzureServiceBusClient
         private readonly int $retryDelayMs = 1000,
     ) {
         $this->tokenGenerator = new SasTokenGenerator($namespace, $sasKeyName, $sasKey, $tokenTtl);
-        $this->baseUrl = "https://{$namespace}.servicebus.windows.net";
+        $this->baseUrl = 'https://'.self::hostFor($namespace);
     }
 
     public static function fromConfig(): self
     {
+        $options = [
+            'tokenTtl' => (int) config('azure-service-bus.sas_token_ttl', 3600),
+            'timeout' => (int) config('azure-service-bus.timeout', 30),
+            'retries' => (int) config('azure-service-bus.retries', 3),
+            'retryDelayMs' => (int) config('azure-service-bus.retry_delay_ms', 1000),
+        ];
+
         $connectionString = config('azure-service-bus.connection_string');
 
         if ($connectionString) {
-            $parsed = self::parseConnectionString($connectionString);
-
-            return new self(
-                namespace: $parsed['namespace'],
-                sasKeyName: $parsed['sasKeyName'],
-                sasKey: $parsed['sasKey'],
-                tokenTtl: (int) config('azure-service-bus.sas_token_ttl', 3600),
-                timeout: (int) config('azure-service-bus.timeout', 30),
-                retries: (int) config('azure-service-bus.retries', 3),
-                retryDelayMs: (int) config('azure-service-bus.retry_delay_ms', 1000),
-            );
+            return self::fromConnectionString($connectionString, ...$options);
         }
 
         $namespace = config('azure-service-bus.namespace');
@@ -59,25 +78,26 @@ class AzureServiceBusClient
             throw AzureServiceBusException::missingConfiguration('sas_key');
         }
 
-        return new self(
-            namespace: $namespace,
-            sasKeyName: $sasKeyName,
-            sasKey: $sasKey,
-            tokenTtl: (int) config('azure-service-bus.sas_token_ttl', 3600),
-            timeout: (int) config('azure-service-bus.timeout', 30),
-            retries: (int) config('azure-service-bus.retries', 3),
-            retryDelayMs: (int) config('azure-service-bus.retry_delay_ms', 1000),
-        );
+        return new self($namespace, $sasKeyName, $sasKey, ...$options);
     }
 
-    public static function fromConnectionString(string $connectionString): self
-    {
+    public static function fromConnectionString(
+        string $connectionString,
+        int $tokenTtl = 3600,
+        int $timeout = 30,
+        int $retries = 3,
+        int $retryDelayMs = 1000,
+    ): self {
         $parsed = self::parseConnectionString($connectionString);
 
         return new self(
             namespace: $parsed['namespace'],
             sasKeyName: $parsed['sasKeyName'],
             sasKey: $parsed['sasKey'],
+            tokenTtl: $tokenTtl,
+            timeout: $timeout,
+            retries: $retries,
+            retryDelayMs: $retryDelayMs,
         );
     }
 
@@ -124,52 +144,31 @@ class AzureServiceBusClient
 
     public function sendToQueue(string $queue, ServiceBusMessage $message): void
     {
-        $url = "{$this->baseUrl}/{$queue}/messages";
-        $this->sendMessage($url, $queue, $message);
+        $this->sendMessage("{$this->baseUrl}/{$queue}/messages", $queue, $message);
     }
 
     public function sendToTopic(string $topic, ServiceBusMessage $message): void
     {
-        $url = "{$this->baseUrl}/{$topic}/messages";
-        $this->sendMessage($url, $topic, $message);
+        $this->sendMessage("{$this->baseUrl}/{$topic}/messages", $topic, $message);
     }
 
     public function receiveAndDelete(string $queue, int $timeout = 30): ?ReceivedMessage
     {
         $url = "{$this->baseUrl}/{$queue}/messages/head?timeout={$timeout}";
-        $response = $this->httpClient()->delete($url);
 
-        if ($response->status() === 204 || $response->status() === 404) {
-            return null;
-        }
-
-        if (! $response->successful()) {
-            throw AzureServiceBusException::receiveFailed($queue, $response->status(), $response->body());
-        }
-
-        return $this->parseResponse($response);
+        return $this->receive($queue, $this->httpClient($this->longPollTimeout($timeout))->delete($url));
     }
 
     public function peekLock(string $queue, int $timeout = 30): ?ReceivedMessage
     {
         $url = "{$this->baseUrl}/{$queue}/messages/head?timeout={$timeout}";
-        $response = $this->httpClient()->post($url, []);
 
-        if ($response->status() === 204 || $response->status() === 404) {
-            return null;
-        }
-
-        if (! $response->successful()) {
-            throw AzureServiceBusException::receiveFailed($queue, $response->status(), $response->body());
-        }
-
-        return $this->parseResponse($response);
+        return $this->receive($queue, $this->httpClient($this->longPollTimeout($timeout))->post($url, []));
     }
 
     public function completeMessage(string $queue, string $messageId, string $lockToken): void
     {
-        $url = "{$this->baseUrl}/{$queue}/messages/{$messageId}/{$lockToken}";
-        $response = $this->httpClient()->delete($url);
+        $response = $this->httpClient()->delete($this->lockedMessageUrl($queue, $messageId, $lockToken));
 
         if (! $response->successful()) {
             throw AzureServiceBusException::deleteFailed($queue, $messageId, $lockToken);
@@ -178,44 +177,89 @@ class AzureServiceBusClient
 
     public function abandonMessage(string $queue, string $messageId, string $lockToken): void
     {
-        $url = "{$this->baseUrl}/{$queue}/messages/{$messageId}/{$lockToken}";
-        $response = $this->httpClient()->put($url, []);
+        $response = $this->httpClient()->put($this->lockedMessageUrl($queue, $messageId, $lockToken), []);
 
         if (! $response->successful()) {
-            throw AzureServiceBusException::deleteFailed($queue, $messageId, $lockToken);
+            throw AzureServiceBusException::abandonFailed($queue, $messageId, $lockToken);
+        }
+    }
+
+    /**
+     * Extend the peek-lock on a message so long-running processing does not
+     * lose the lock (and have the message redelivered) before it completes.
+     * Use Azure's Location unchanged: its message reference may be a sequence
+     * number rather than the application-defined MessageId.
+     */
+    public function renewLock(ReceivedMessage $message): void
+    {
+        $location = $message->getLockLocation();
+
+        // Never send the namespace's SAS token to a different origin.
+        if ($location === null || ! str_starts_with($location, $this->baseUrl.'/')) {
+            throw AzureServiceBusException::invalidLockLocation();
+        }
+
+        $response = $this->httpClient()->send('POST', $location);
+
+        if (! $response->successful()) {
+            throw AzureServiceBusException::renewLockFailed($location);
         }
     }
 
     public function receiveFromSubscription(string $topic, string $sub, int $timeout = 30): ?ReceivedMessage
     {
         $url = "{$this->baseUrl}/{$topic}/subscriptions/{$sub}/messages/head?timeout={$timeout}";
-        $response = $this->httpClient()->post($url, []);
 
-        if ($response->status() === 204 || $response->status() === 404) {
-            return null;
-        }
-
-        if (! $response->successful()) {
-            throw AzureServiceBusException::receiveFailed("{$topic}/subscriptions/{$sub}", $response->status(), $response->body());
-        }
-
-        return $this->parseResponse($response);
+        return $this->receive(
+            "{$topic}/subscriptions/{$sub}",
+            $this->httpClient($this->longPollTimeout($timeout))->post($url, []),
+        );
     }
 
     public function completeSubscriptionMessage(string $topic, string $sub, string $msgId, string $lockToken): void
     {
-        $url = "{$this->baseUrl}/{$topic}/subscriptions/{$sub}/messages/{$msgId}/{$lockToken}";
-        $response = $this->httpClient()->delete($url);
+        $response = $this->httpClient()->delete($this->lockedMessageUrl("{$topic}/subscriptions/{$sub}", $msgId, $lockToken));
 
         if (! $response->successful()) {
             throw AzureServiceBusException::deleteFailed("{$topic}/subscriptions/{$sub}", $msgId, $lockToken);
         }
     }
 
+    public function abandonSubscriptionMessage(string $topic, string $sub, string $msgId, string $lockToken): void
+    {
+        $response = $this->httpClient()->put($this->lockedMessageUrl("{$topic}/subscriptions/{$sub}", $msgId, $lockToken), []);
+
+        if (! $response->successful()) {
+            throw AzureServiceBusException::abandonFailed("{$topic}/subscriptions/{$sub}", $msgId, $lockToken);
+        }
+    }
+
+    private function receive(string $source, Response $response): ?ReceivedMessage
+    {
+        if ($response->status() === 204 || $response->status() === 404) {
+            return null;
+        }
+
+        if (! $response->successful()) {
+            throw AzureServiceBusException::receiveFailed($source, $response->status(), $response->body());
+        }
+
+        return $this->parseResponse($response);
+    }
+
+    private function lockedMessageUrl(string $entityPath, string $messageId, string $lockToken): string
+    {
+        return "{$this->baseUrl}/{$entityPath}/messages/".rawurlencode($messageId).'/'.rawurlencode($lockToken);
+    }
+
+    private function longPollTimeout(int $receiveTimeout): int
+    {
+        return max($this->timeout, $receiveTimeout + self::LONG_POLL_GRACE_SECONDS);
+    }
+
     private function queueDescription(string $queue): ?\SimpleXMLElement
     {
-        $url      = "{$this->baseUrl}/{$queue}";
-        $response = $this->httpClient()->get($url);
+        $response = $this->httpClient()->get("{$this->baseUrl}/{$queue}");
 
         if (! $response->successful()) {
             return null;
@@ -258,7 +302,7 @@ class AzureServiceBusClient
         }
     }
 
-    private function parseResponse(\Illuminate\Http\Client\Response $response): ReceivedMessage
+    private function parseResponse(Response $response): ReceivedMessage
     {
         $brokerPropertiesHeader = $response->header('BrokerProperties');
         $brokerProperties = $brokerPropertiesHeader ? (json_decode($brokerPropertiesHeader, true) ?? []) : [];
@@ -273,23 +317,55 @@ class AzureServiceBusClient
             }
         }
 
-        $contentType = $response->header('Content-Type') ?? 'application/json';
+        $contentType = $response->header('Content-Type') ?: 'application/json';
 
         return new ReceivedMessage(
             body: $response->body(),
             brokerProperties: $brokerProperties,
             lockToken: $lockToken,
             contentType: $contentType,
+            lockLocation: $response->header('Location') ?: null,
         );
     }
 
-    private function httpClient(): PendingRequest
+    /**
+     * Only transient failures are retried: connection errors and the statuses
+     * Azure uses for "request not processed" (429 throttled, 503 server busy).
+     * Everything else (401, 404, 500, …) is returned immediately so the caller
+     * can handle it, and is never retried — retrying a 500 on send could
+     * enqueue the same message twice.
+     */
+    private function httpClient(?int $timeout = null): PendingRequest
     {
         $token = $this->tokenGenerator->generate($this->baseUrl);
 
         return Http::withHeaders(['Authorization' => $token])
-            ->timeout($this->timeout)
-            ->retry($this->retries, $this->retryDelayMs);
+            ->timeout($timeout ?? $this->timeout)
+            ->retry(
+                max(1, $this->retries),
+                $this->retryDelayMs,
+                fn (?Throwable $e) => self::isRetryable($e),
+                throw: false,
+            );
+    }
+
+    private static function isRetryable(?Throwable $e): bool
+    {
+        if ($e instanceof ConnectionException) {
+            return true;
+        }
+
+        return $e instanceof RequestException
+            && in_array($e->response->status(), self::RETRYABLE_STATUSES, true);
+    }
+
+    /**
+     * Resolve the namespace into a fully qualified host. A bare namespace name
+     * maps to the public Azure cloud; anything containing a dot is used as-is.
+     */
+    public static function hostFor(string $namespace): string
+    {
+        return str_contains($namespace, '.') ? $namespace : "{$namespace}.servicebus.windows.net";
     }
 
     private static function parseConnectionString(string $connectionString): array
@@ -321,13 +397,18 @@ class AzureServiceBusClient
         }
 
         $endpoint = $params['Endpoint'];
-        $host = parse_url($endpoint, PHP_URL_HOST) ?? $endpoint;
-        $namespace = str_replace('.servicebus.windows.net', '', $host);
+        $host = parse_url($endpoint, PHP_URL_HOST) ?: $endpoint;
+
+        // Public cloud hosts are reduced to the bare namespace name; sovereign
+        // cloud hosts (usgovcloudapi.net, chinacloudapi.cn, …) are kept whole.
+        $namespace = str_ends_with($host, '.servicebus.windows.net')
+            ? substr($host, 0, -strlen('.servicebus.windows.net'))
+            : $host;
 
         return [
-            'namespace'  => $namespace,
+            'namespace' => $namespace,
             'sasKeyName' => $params['SharedAccessKeyName'],
-            'sasKey'     => $params['SharedAccessKey'],
+            'sasKey' => $params['SharedAccessKey'],
         ];
     }
 }

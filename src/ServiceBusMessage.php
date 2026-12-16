@@ -7,6 +7,7 @@ namespace Marmanik\AzureServiceBus;
 class ServiceBusMessage
 {
     private array $brokerProperties = [];
+
     private array $customProperties = [];
 
     public function __construct(
@@ -63,7 +64,11 @@ class ServiceBusMessage
 
     public function withScheduledEnqueueTime(\DateTimeInterface $dateTime): self
     {
-        $this->brokerProperties['ScheduledEnqueueTimeUtc'] = $dateTime->format('D, d M Y H:i:s \G\M\T');
+        // Azure expects an RFC 1123 timestamp in UTC; convert first so a
+        // DateTime in any other timezone is not shifted by its UTC offset.
+        $this->brokerProperties['ScheduledEnqueueTimeUtc'] = \DateTimeImmutable::createFromInterface($dateTime)
+            ->setTimezone(new \DateTimeZone('UTC'))
+            ->format('D, d M Y H:i:s \G\M\T');
 
         return $this;
     }

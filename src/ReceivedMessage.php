@@ -11,6 +11,7 @@ class ReceivedMessage
         private readonly array $brokerProperties = [],
         private readonly string $lockToken = '',
         private readonly string $contentType = 'application/json',
+        private readonly ?string $lockLocation = null,
     ) {}
 
     public function getBody(): string
@@ -28,6 +29,11 @@ class ReceivedMessage
     public function getLockToken(): string
     {
         return $this->lockToken;
+    }
+
+    public function getLockLocation(): ?string
+    {
+        return $this->lockLocation;
     }
 
     public function getMessageId(): ?string
